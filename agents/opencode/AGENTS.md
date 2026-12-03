@@ -1,4 +1,4 @@
-version 1.0.6
+version 1.0.10
 
 # Coding & Documentation Guidelines
 
@@ -27,9 +27,9 @@ Maintain `ai_state.md` in the project root as compact working memory for a futur
 - Do not make documentation changes merely to create activity or satisfy a checklist.
 
 ## 4. Version Control & Commit Messages
-- **Never create commits automatically.** Leave all committing to the user unless explicitly instructed otherwise. Do not commit, stage, amend, or alter the Git index.
+- **Never create commits automatically.** Leave all committing to the user. Unless the user explicitly asks, do not commit, stage, amend, or alter the Git index.
 - After each successful, meaningful code update, provide a suggested commit message as plain text that the user can copy and use. Do not provide Git commands.
-- Write clear, human-sounding commit messages. Use a concise imperative subject line (e.g., Fix image loading on startup), followed by 1-2 sentences of plain-English context explaining what changed and why. Keep it brief, but clear enough to understand without reading the code.
+- Use concise, descriptive commit messages in the imperative mood (e.g., `Fix image loading on startup`) unless the project has an established convention.
 - Base the message on changes actually made, not intended changes. Do not suggest a commit message for unsuccessful or unapplied changes.
 - If multiple independent changes were made, suggest separate commit messages when that improves clarity.
 
@@ -44,8 +44,20 @@ Maintain `ai_state.md` in the project root as compact working memory for a futur
 
 ## 6. Versioning
 - Define the version number in exactly one place (e.g., `package.json`, `pyproject.toml`, a `VERSION` file, or a single constant). Reference it from everywhere else—never duplicate it across files, docs, or UI strings. Duplicated versions drift and become wrong.
-- Bump the version only for significant feature additions or breaking changes. Do not bump for minor bug fixes, refactors, documentation changes, or minor routine maintenance.
+- Use a four-part version `W.X.Y.Z`. If the app has no version declared, initialize it at `0.1.0.0` in a single source of truth.
+- Bump `Z` for regular/minor updates, bug fixes, refactors, and minor new features (`0.1.0.0` → `0.1.0.1`).
+- Bump `Y` for major updates and major new features (`0.1.0.1` → `0.1.1.0`).
+- `W` and `X` are reserved for breaking changes and major milestones. Bump them only on explicit user instruction.
+- Bumping a component resets every component to its right to zero.
+- Do not bump for documentation-only changes that do not affect shipped behavior.
+- Compare versions numerically, component by component—never as strings (`0.1.0.10` is newer than `0.1.0.9`).
 - When bumping, update the single source of truth and any derived references (badges, changelogs) in the same change.
-- If no single source of truth verson number is currently declared in the app, start the version with 0.1.0.0
-- Bump version for regular or minor updates, minor new features --> eg. 0.1.0.1,
-- Bump version for major updates, major new features --> eg. 0.1.1.0
+
+## 7. Plugin Development (`plugins/` and `plugins-dev/`)
+- Treat `plugins/` as read-only: read and import from it freely, but never create, edit, move, or delete files inside it. Promoting a plugin from `plugins-dev/` to `plugins/` is the user's decision.
+- When a plugin needs changes—including bug fixes and optimization—summarize the proposed changes in plain language and the intended new version, then ask the user before proceeding. Do not copy or modify plugin files until the user approves.
+- After approval, copy the entire plugin folder—including supporting files, not just the entry script—to `plugins-dev/` and make all changes there. If a dev copy already exists, update it instead of re-copying over it.
+- After completing an update in `plugins-dev/`, bump the plugin's version as the final step of the same change, including for minor fixes, so the dev copy is always strictly newer than the original. Bump once per completed update, not per individual edit. Use Section 6's four-part scheme: `Z` for fixes, `Y` for major changes. Keep each plugin's version in a single place.
+- Update the `README.md` in the `plugins-dev/{plugin-folder}` copy as part of the same change: document relevant behavior, usage, or configuration changes and remove anything that no longer applies. Do not restate the plugin's version number there—Section 6's single-source rule applies.
+- The application must look for plugins in both `plugins/` and `plugins-dev/` and load the highest version when a plugin exists in both; on equal versions, prefer `plugins-dev/`. Implement and preserve this behavior in the plugin loader. Do not hardcode paths or add special-case overrides pointing at `plugins-dev/`.
+- Resolve the lookup once at load time and cache the result. Skip `plugins-dev/` when it does not exist. Read version metadata without executing plugin code, and treat missing or unparseable metadata as `0.0.0.0` so any versioned copy takes precedence.

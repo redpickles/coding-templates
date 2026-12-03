@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>llm-connection-manager demo</title>
+    <style>
+      /* Any theme you set on :root flows into the element (custom properties
+         inherit into shadow DOM). Delete this block to use the plugin defaults. */
+      :root {
+        --bg: #0f1115;
+        --panel: #171a21;
+        --panel-2: #1e222b;
+        --border: #262b36;
+        --text: #e6e8ec;
+        --muted: #8a919c;
+        --accent: #5b8cff;
+        --accent-hover: #6f9bff;
+        --danger: #ff6b6b;
+        --ok: #37c57d;
+        --on-accent: #ffffff;
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--text);
+        font-family: ui-sans-serif, system-ui, sans-serif;
+        padding: 24px;
+        display: flex;
+        gap: 24px;
+        flex-wrap: wrap;
+      }
+      aside {
+        max-width: 320px;
+        font-size: 13px;
+        line-height: 1.6;
+        color: var(--muted);
+      }
+      aside h1 { font-size: 16px; color: var(--text); }
+      code { background: var(--panel-2); padding: 1px 4px; border-radius: 4px; }
+    </style>
+  </head>
+  <body>
+    <llm-connection-manager show-model allow-custom-model></llm-connection-manager>
+
+    <aside>
+      <h1>Host integration</h1>
+      <p>
+        This panel owns its own state. A host app reads the active connection
+        and model from it and does its own chat requests. The live readout below
+        is rebuilt from the element's events.
+      </p>
+      <pre id="out">{}</pre>
+
+      <p>
+        Try it against a local server with CORS open, e.g.
+        <code>OLLAMA_ORIGINS=* ollama serve</code>, or add a proxy and set
+        <code>proxy-url</code> (see <code>examples/</code>).
+      </p>
+    </aside>
+
+    <!-- No build step: just load the module and use the tag. -->
+    <script type="module" src="./llm-connection-manager.js"></script>
+    <script type="module">
+      const el = document.querySelector("llm-connection-manager");
+      const out = document.getElementById("out");
+      const show = () => { out.textContent = JSON.stringify(el.getState(), null, 2); };
+      el.addEventListener("llm-connection-manager", show);
+      show();
+
+      // Programmatic use, from anywhere:
+      //   document.querySelector("llm-connection-manager").addConnection({
+      //     name: "Ollama", url: "http://localhost:11434", key: "" });
+      // And without any element on the page:
+      //   globalThis.LlmConnectionManager.readState();
+    </script>
+  </body>
+</html>

@@ -1,0 +1,2 @@
+This version is 1.0.0 written for python
+It is currently behind the js version.
