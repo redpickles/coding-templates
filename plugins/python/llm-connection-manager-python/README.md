@@ -12,12 +12,12 @@ Unlike the browser plugin it is **framework-neutral**: `LlmConnectionManager` is
 pure logic you can drop into any Python app, and `ConnectionPanel` is an *optional*
 **tkinter** widget that binds to it. A headless/CLI path works with no display.
 
-Version **0.1.0.0**. Files:
+Version **0.1.0.1**. Files:
 
 | File | What it is |
 | --- | --- |
 | `llm_connection_manager.py` | The plugin (core + optional tkinter panel + CLI demo). |
-| `llm_connection_manager.md` | This documentation. |
+| `README.md` | This documentation. |
 | `examples/basic_usage.py` | Headless integration: manage connections, read the active one. |
 | `examples/gui_app.py` | Minimal tkinter app using `ConnectionPanel`. |
 | `examples/proxy_stdlib.py` | Optional models-proxy (stdlib `http.server`) for a browser front-end. |
@@ -157,6 +157,8 @@ Read saved config without building a live manager:
 ```python
 state = LlmConnectionManager.read_state()                       # default store/prefix
 state = LlmConnectionManager.read_state(store=my_store, prefix="app2")
+conns = LlmConnectionManager.read_connections()                 # Connection[] (no active/model)
+conns = LlmConnectionManager.read_connections(prefix="app2")    # custom prefix
 ```
 
 ---
@@ -220,11 +222,20 @@ list and Test connection, so they can never disagree:
 - **Proxy mode** (`proxy_url` set): `POST { baseUrl, apiKey? }` → reads
   `{ models: string[] }`.
 - **Direct mode** (default): `GET models_url(base)` with a `Bearer` header only
-  when a key exists; reads `{ data: [{ id }] }`.
+  when a key exists.
+
+The model list is extracted leniently (`_extract_models`): OpenAI's
+`{data: [{id}]}` is the contract, but local servers drift — Ollama's native API
+answers `{models: [{name}]}`, some custom builds answer `{models: ["id"]}` or a
+bare array. `id` (then `name`) is taken from objects, plain strings are accepted,
+and the result is deduped and sorted, so a reachable server never silently yields
+an empty list.
 
 The lowest-level HTTP is `urllib_send(method, url, headers, body, timeout)` —
 inject your own via `send=` (for `requests`, `httpx`, `aiohttp`, or a test stub).
-Any non-2xx or network error returns `(False, [])`.
+A non-2xx or network error returns `(False, [])`; **any 2xx counts as
+connected** — even a body that isn't JSON (`(True, [])`) — because an
+unreachable server and a reachable one that lists nothing are different states.
 
 ---
 
@@ -252,6 +263,11 @@ Any non-2xx or network error returns `(False, [])`.
   tkinter panel turns it on so the window never blocks).
 - **Stale-load guard.** `refresh_models` bumps a monotonic token; a late threaded
   response is discarded so a fast switch never paints stale options.
+- **Test refills the dropdown.** A successful `test_connection()` adopts the models
+  the server returned — bumping the same load token so a late threaded refresh
+  can't overwrite them — while a failed Test leaves the current list alone. In
+  the panel, a reachable server that lists nothing says so explicitly:
+  `● Connected — the server listed no models`.
 - **Key masking.** Listed profiles show `first3…last2` (e.g. `sec…cd`) or `no key`.
 - **Blank-name rejection.** Add and Save ignore a blank/whitespace name.
 - **`connected` is not reset on switch.** It changes only when you call
@@ -265,7 +281,9 @@ Any non-2xx or network error returns `(False, [])`.
   name/URL/API-key entries, **Save / Add / Forget** buttons, the Model
   dropdown (`ttk.Combobox` — `readonly`, or `normal` when `allow_custom_model=True`),
   the current-model readout (when `show_model`), and the **Test connection** button
-  with a `● Connected / ○ Could not connect / Set a URL and test.` status.
+  with a `● Connected / ○ Could not connect / Set a URL and test.` status — an
+  answered server whose list came back empty reads `● Connected — the server
+  listed no models`.
 - **Threading.** `ConnectionPanel(..., threaded_refresh=True)` (the default) puts
   every automatic model reload on a worker thread and marshals the resulting
   updates back through a `queue.Queue` drained by an `after()` pump — the safe way

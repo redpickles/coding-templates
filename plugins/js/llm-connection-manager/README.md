@@ -8,13 +8,12 @@ switch / delete flow, the same **Model-id dropdown**, the same **Test connection
 button and status line, and the same **currently-connected-model** readout — all in
 one file that drops into any app with no build step and minimal configuration.
 
-Version: the **`@version` tag at the top of `llm-connection-manager.js`** is the single
-source of truth; this file deliberately does not repeat the number. Files:
+Version **0.1.0.0**. Files:
 
 | File | What it is |
 | --- | --- |
 | `llm-connection-manager.js` | The plugin (one custom element, no dependencies). |
-| `llm-connection-manager.md` | This documentation. |
+| `README.md` | This documentation. |
 | `demo.html` | Standalone page — open it in a browser to try the element. |
 | `examples/proxy.route.nextjs.ts` | Drop-in proxy for a Next.js App Router app. |
 | `examples/proxy.express.mjs` | Drop-in proxy for a plain Node/Express app. |
@@ -63,14 +62,15 @@ If your LLM server already answers cross-origin requests (CORS open — e.g.
   - **Delete ("Forget")**: removes the profile; if it was active, falls back to
     the first remaining one, so there is always a profile pointed at (or none).
 - **Model-id dropdown** — loads the model list for the active server. When the
-  server returns models it becomes a `<select>`; while the list is still arriving
-  it reads *"Loading models…"* and is disabled; when the server answers but offers
-  none it shows a single *"Type a model id"* placeholder. Setting
+  server returns models it becomes a `<select>`; when it returns none it shows a
+  single *"Type a model id"* placeholder (exactly like the source app). Setting
   `allow-custom-model` turns it into an editable combo box (free-typed id with the
   server's list as autocomplete suggestions).
-- **Test connection** — pings the active server and shows
-  `● Connected` / `○ Could not connect` / `Set a URL and test.`, plus one line
-  underneath saying **why** it failed, when it failed (see *Diagnostics*). It does
+- **Test connection** — pings the active server through the same fetch the
+  dropdown uses and shows `● Connected` / `○ Could not connect` /
+  `Set a URL and test.` A server that answers but listed no models says so
+  explicitly: `● Connected — the server listed no models`. On success the
+  returned models refill the dropdown; on failure the list is left alone. It does
   **not** switch or rewrite anything.
 - **Currently connected model** — `show-model` renders the readout
   (`Connected: <id>` / `Not connected`). Programmatically, `getModel()` always
@@ -135,39 +135,6 @@ document.querySelector("llm-connection-manager")
     // Repoint your chat client at activeConnection.baseUrl / .apiKey / model.
   });
 ```
-
-### Diagnostics (`lastError`)
-
-A failed **Test connection** or model-list load no longer collapses into
-`○ Could not connect`. The element keeps the reason, shows it as one line under
-the status, and exposes it to the host:
-
-```js
-const el = document.querySelector("llm-connection-manager");
-el.lastError; // null when the last attempt reached something, else for example:
-// { kind: "proxy-error", status: 502,
-//   message: "the app's proxy (/api/llm/models) failed: could not reach http://10.0.0.5:1234/v1/models" }
-```
-
-| `kind` | Meaning |
-| --- | --- |
-| `proxy-error` | The proxy answered, but with a non-2xx status. |
-| `proxy-shape` | The proxy answered 200 without `{"models": [...]}`. |
-| `proxy-unreachable` | The proxy endpoint did not answer at all (app server not running). |
-| `file-origin` | Page opened from disk: direct mode can never work, `proxy-url` is required. |
-| `http-error` | The model server answered non-2xx; `401`/`403` read as a rejected key. |
-| `bad-response` | The model server replied with something that is not JSON. |
-| `network` | Host unreachable — in a browser this also covers a CORS-blocked request. |
-| `exception` | The attempt threw before any reply could be classified. |
-
-The `llm-connection-manager` event carries the same object as `detail.error` on the
-`models` and `test` events, so a host can render its own wording.
-
-**Make your proxy say why.** A non-2xx reply whose body is `{"error": "human
-reason"}` is shown verbatim, so a proxy that separates "upstream refused this
-connection" from "upstream rejected the key" turns the status line into an actual
-message. Keep replying `{"models": []}` for a server that is up but has no models:
-that is a success, not an error.
 
 ### Reading saved config without any element
 
@@ -309,7 +276,11 @@ plugin should preserve them:
 - **Direct vs. proxy transport.** One method, `_fetchModelsResult`, serves both the
   dropdown and Test connection, so they can never disagree about "can I reach this
   server". Proxy mode POSTs `{ baseUrl, apiKey }`; direct mode hits
-  `…/v1/models` with a `Bearer` header only when a key exists.
+  `…/v1/models` with a `Bearer` header only when a key exists. Any 2xx answer
+  counts as "connected" — even one whose body can't be parsed — and the model
+  list is extracted leniently (`extractModels`: OpenAI's `{data:[{id}]}`,
+  Ollama's `{models:[{name}]}`, `{models:["id"]}`, bare arrays of strings or
+  objects), so a reachable server never silently yields an empty list.
 - **Shadow DOM isolation.** Styles can't leak in or out; the element is safe next
   to arbitrary host CSS. Only the documented custom properties and the single
   CustomEvent are the boundary.

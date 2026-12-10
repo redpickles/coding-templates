@@ -26,6 +26,37 @@ def models_url(base_url: str) -> str:
     return f"{base}/models" if base.endswith("/v1") else f"{base}/v1/models"
 
 
+def extract_models(data) -> list:
+    """
+    Pull model ids out of whatever shape the server answered with — the same
+    lenient parsing the source app's /api/models route uses: `data`/`models`
+    arrays, `id` then `name` from objects, plain strings, dedupe and sort. A
+    proxy that silently yields NOTHING for a reachable server is the "connected
+    but no model id" trap, so be generous about the shape here.
+    """
+    entries = []
+    if isinstance(data, list):
+        entries = data
+    elif isinstance(data, dict):
+        if isinstance(data.get("data"), list):
+            entries = data["data"]
+        elif isinstance(data.get("models"), list):
+            entries = data["models"]
+
+    ids = []
+    for entry in entries:
+        if isinstance(entry, str):
+            if entry:
+                ids.append(entry)
+        elif isinstance(entry, dict):
+            if isinstance(entry.get("id"), str) and entry.get("id"):
+                ids.append(entry["id"])
+            elif isinstance(entry.get("name"), str) and entry.get("name"):
+                ids.append(entry["name"])
+
+    return sorted(set(ids))
+
+
 class Handler(BaseHTTPRequestHandler):
     def _send_json(self, status, obj):
         payload = json.dumps(obj).encode("utf-8")
@@ -58,8 +89,7 @@ class Handler(BaseHTTPRequestHandler):
             if not (200 <= code < 300):
                 return self._send_json(code, {"models": []})
             data = json.loads(raw)
-            models = sorted(e["id"] for e in data.get("data", []) if e.get("id"))
-            self._send_json(200, {"models": models})
+            self._send_json(200, {"models": extract_models(data)})
         except urllib.error.HTTPError as e:
             self._send_json(e.code, {"models": []})
         except Exception:

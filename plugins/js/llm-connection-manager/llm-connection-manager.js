@@ -27,15 +27,7 @@
  * script (it also publishes `globalThis.LlmConnectionManager` so a harness can
  * read saved config without ever mounting the element).
  *
- * @version 0.1.0.1   See llm-connection-manager.md for full documentation.
- *
- * Changelog 0.1.0.1 (over 0.1.0.0 in plugins/):
- *   - Failures are no longer flattened to "Could not connect". _fetchModelsResult
- *     reports why, `lastError` exposes it, and the status area shows the reason
- *     verbatim when a proxy answers {"error": "..."} - the single hardest thing
- *     to debug in practice.
- *   - The model dropdown reads "Loading models..." and is disabled while its list
- *     is in flight, instead of briefly looking like a one-item list.
+ * @version 0.1.0.0   See README.md for full documentation.
  */
 
 (function () {
@@ -52,34 +44,33 @@
     return `${base}/v1/models`;
   }
 
-  /**
-   * Pull a human-readable reason out of a failed response body. A well-behaved
-   * proxy answers a non-2xx status with {"error": "why it failed"}, which beats
-   * the browser's opaque "Failed to fetch" every time, so keep whatever the
-   * server actually said. Best-effort: never throws, returns null if there is
-   * nothing usable.
-   */
-  async function bodyError(res) {
-    let text = "";
-    try {
-      text = (await res.text()).trim();
-    } catch {
-      return null;
+  // Pull model ids out of whatever shape the server answered with (mirrors the
+  // source app's /api/models extractModels). OpenAI's `{data: [{id}]}` is the
+  // contract, but local servers drift: Ollama's native API answers
+  // `{models: [{name}]}`, some custom builds answer `{models: ["id"]}` or a
+  // bare array. Take `id` (then `name`) from objects, accept plain strings,
+  // dedupe and sort — a listing that silently yields NOTHING for a reachable
+  // server is the "connected but no model id" trap, so be generous here.
+  function extractModels(data) {
+    let entries = [];
+    if (Array.isArray(data)) {
+      entries = data;
+    } else if (data && typeof data === "object") {
+      if (Array.isArray(data.data)) entries = data.data;
+      else if (Array.isArray(data.models)) entries = data.models;
     }
-    if (!text) return null;
-    try {
-      const parsed = JSON.parse(text);
-      const err = parsed && typeof parsed.error === "string" ? parsed.error.trim() : "";
-      if (err) return err;
-    } catch {
-      /* Plain text body: the text itself is the clue. */
-    }
-    return text.slice(0, 240);
-  }
 
-  /** One-line reason for a failed server round trip, for `lastError` and the UI. */
-  function makeError(kind, status, message) {
-    return { kind, status: status ?? null, message };
+    const ids = [];
+    for (const entry of entries) {
+      if (typeof entry === "string") {
+        if (entry) ids.push(entry);
+      } else if (entry && typeof entry === "object") {
+        if (typeof entry.id === "string" && entry.id) ids.push(entry.id);
+        else if (typeof entry.name === "string" && entry.name) ids.push(entry.name);
+      }
+    }
+
+    return [...new Set(ids)].sort();
   }
 
   // Short human label for a connection seeded from a bare URL: its host, so
@@ -229,10 +220,6 @@
     .status { font-size: 12px; color: var(--muted, #8a919c); min-height: 16px; }
     .status.ok { color: var(--ok, #37c57d); }
     .status.err { color: var(--danger, #ff6b6b); }
-    .error-note {
-      font-size: 12px; line-height: 1.45; color: var(--danger, #ff6b6b);
-      margin: 2px 0 4px; overflow-wrap: anywhere;
-    }
 
     .model-readout {
       font-size: 12px;
@@ -298,9 +285,6 @@
       /** @type {string[]} */ this._models = [];
       /** @type {"ok"|"err"|null} */ this._connected = null;
       /** @type {boolean} */ this._testing = false;
-      /** @type {{kind: string, status: number|null, message: string}|null} */
-      this._lastError = null;
-      /** @type {boolean} */ this._modelsLoading = false;
 
       // Guards so attribute-during-upgrade and the first mount don't re-do work.
       this._refs = null;
@@ -477,14 +461,7 @@
      * Test connection and the dropdown share exactly one code path.
      * @param {string} baseUrl
      * @param {string} apiKey
-     * @returns {Promise<{ok: boolean, models: string[],
-     *   error: {kind: string, status: number|null, message: string}|null}>}
-     *   Failure kinds: proxy-error (app proxy replied non-2xx; an {"error": "..."}
-     *   body is shown verbatim), proxy-shape (did not answer {"models": [...]}),
-     *   proxy-unreachable (the proxy itself is not answering), file-origin (page
-     *   opened from disk, so direct mode can never work), http-error (model server
-     *   replied non-2xx, with 401/403 called out as a rejected key), bad-response,
-     *   network (host unreachable, or the browser blocked the request as CORS).
+     * @returns {Promise<{ok: boolean, models: string[]}>}
      */
     async _fetchModelsResult(baseUrl, apiKey) {
       const proxy = this.proxyUrl;
@@ -499,113 +476,30 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ baseUrl, apiKey: apiKey || undefined }),
           });
-          if (!res.ok) {
-            const why = await bodyError(res);
-            return {
-              ok: false,
-              models: [],
-              error: makeError(
-                "proxy-error",
-                res.status,
-                `the app's proxy (${proxy}) failed: ${why || `HTTP ${res.status}`}`,
-              ),
-            };
-          }
-          let data;
-          try {
-            data = await res.json();
-          } catch {
-            return {
-              ok: false,
-              models: [],
-              error: makeError(
-                "proxy-shape",
-                res.status,
-                `the app's proxy (${proxy}) did not answer with JSON`,
-              ),
-            };
-          }
-          if (!Array.isArray(data?.models)) {
-            return {
-              ok: false,
-              models: [],
-              error: makeError(
-                "proxy-shape",
-                res.status,
-                `the app's proxy (${proxy}) did not answer with {"models": [...]}`,
-              ),
-            };
-          }
-          const models = data.models.filter((m) => typeof m === "string" && m).sort();
-          return { ok: true, models, error: null };
+          if (!res.ok) return { ok: false, models: [] };
+          const data = await res.json().catch(() => null);
+          return { ok: true, models: extractModels(data) };
         } catch {
-          return {
-            ok: false,
-            models: [],
-            error: makeError(
-              "proxy-unreachable",
-              null,
-              `the app's proxy (${proxy}) is not answering - is the app's own server running?`,
-            ),
-          };
+          return { ok: false, models: [] };
         }
       }
 
       // Direct mode: no proxy configured, so hit the server itself. Works when
       // the server sends CORS headers (Ollama with OLLAMA_ORIGINS=*, LM Studio,
       // etc.) or when the page runs in a context that doesn't enforce them.
-      if (typeof location !== "undefined" && location.protocol === "file:") {
-        return {
-          ok: false,
-          models: [],
-          error: makeError(
-            "file-origin",
-            null,
-            "this page was opened straight from the filesystem, so the browser will not let it reach " +
-              "a model server directly. Serve the app from its own server and set proxy-url.",
-          ),
-        };
-      }
-      const url = modelsUrl(baseUrl);
+      // Any 2xx counts as "connected" — even a body we can't parse — because
+      // an unreachable server and a reachable one that lists nothing are
+      // different states (mirrors the source app: res.ok decides, extractModels
+      // decides the list).
       try {
-        const res = await fetch(url, {
+        const res = await fetch(modelsUrl(baseUrl), {
           headers: { ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) },
         });
-        if (!res.ok) {
-          const why = await bodyError(res);
-          const lead =
-            res.status === 401 || res.status === 403
-              ? `the server rejected this connection's API key (HTTP ${res.status})`
-              : `the model server replied HTTP ${res.status}`;
-          return {
-            ok: false,
-            models: [],
-            error: makeError("http-error", res.status, `${lead}${why ? `: ${why}` : ""}`),
-          };
-        }
-        let data;
-        try {
-          data = await res.json();
-        } catch {
-          return {
-            ok: false,
-            models: [],
-            error: makeError("bad-response", res.status, `${url} did not answer with JSON`),
-          };
-        }
-        const models = (data.data ?? []).map((m) => m.id).filter(Boolean).sort();
-        return { ok: true, models, error: null };
+        if (!res.ok) return { ok: false, models: [] };
+        const data = await res.json().catch(() => null);
+        return { ok: true, models: extractModels(data) };
       } catch {
-        return {
-          ok: false,
-          models: [],
-          error: makeError(
-            "network",
-            null,
-            `could not reach ${url}. In a browser that usually means the server refused this page's ` +
-              "origin (CORS) or the host is down; set proxy-url to route around it.",
-          ),
-        };
+        return { ok: false, models: [] };
       }
     }
 
@@ -617,23 +511,15 @@
     _loadModels() {
       const token = ++this._modelLoadToken;
       this._models = [];
-      this._modelsLoading = true;
       this._updateModelSelect();
 
       const { baseUrl, apiKey } = this._activePair();
-      this._fetchModelsResult(baseUrl, apiKey).then(({ models, error }) => {
+      this._fetchModelsResult(baseUrl, apiKey).then(({ models }) => {
         if (token !== this._modelLoadToken) return; // a newer load won
-        this._modelsLoading = false;
         this._models = models;
-        this._lastError = error || null;
         this._updateModelSelect();
-        this._updateStatus();
         this._reconcileModel();
-        this._emit("models", {
-          models: this._models,
-          model: this._model,
-          error: this._lastError,
-        });
+        this._emit("models", { models: this._models, model: this._model });
       });
     }
 
@@ -671,16 +557,6 @@
     /** The id of the currently connected model, or null. */
     getModel() {
       return this._model;
-    }
-
-    /**
-     * Why the last model-list fetch / Test connection failed, or null when the last
-     * attempt reached the server. Hosts that render their own diagnostics should use
-     * this rather than guessing from "Could not connect".
-     * @returns {{kind: string, status: number|null, message: string}|null}
-     */
-    get lastError() {
-      return this._lastError;
     }
 
     /** @returns {Connection|null} */
@@ -786,31 +662,39 @@
     }
 
     /**
-     * Test-connection button. Repoints nothing; just pings the active server and
-     * shows the ok/err status, exactly like the source app.
+     * Test-connection button. Pings the active server through the same
+     * _fetchModelsResult the model list uses, so the two can never disagree.
+     * On success the returned models refill the dropdown (mirrors the source
+     * app's handleTest); on failure the current list is left alone.
      * @returns {Promise<boolean>} true when the server answered.
      */
     async testConnection() {
       this._testing = true;
       this._updateTestButton();
+      let ok = false;
       try {
         const { baseUrl, apiKey } = this._activePair();
-        const result = await this._fetchModelsResult(baseUrl, apiKey);
-        this._connected = result.ok ? "ok" : "err";
-        this._lastError = result.error || null;
-      } catch (err) {
+        const { ok: answered, models } = await this._fetchModelsResult(baseUrl, apiKey);
+        ok = answered;
+        this._connected = ok ? "ok" : "err";
+        if (ok) {
+          // Bump the load token so an in-flight _loadModels can't overwrite
+          // this fresher result, then adopt the models exactly like _loadModels
+          // does once its fetch lands.
+          this._modelLoadToken++;
+          this._models = models;
+          this._updateModelSelect();
+          this._reconcileModel();
+          this._emit("models", { models: this._models, model: this._model });
+        }
+      } catch {
         this._connected = "err";
-        this._lastError = makeError(
-          "exception",
-          null,
-          `the connection test itself failed: ${err && err.message ? err.message : String(err)}`,
-        );
       } finally {
         this._testing = false;
         this._updateTestButton();
         this._updateStatus();
       }
-      this._emit("test", { ok: this._connected === "ok", error: this._lastError });
+      this._emit("test", { ok: this._connected === "ok" });
       return this._connected === "ok";
     }
 
@@ -913,10 +797,6 @@
       // Test button + status ---------------------------------------------------
       const testBtn = el("button", "btn secondary", "Test connection");
       const status = el("div", "status", "Set a URL and test.");
-      // One line of "why", shown only when something actually failed. Without it a
-      // missing proxy, a refused host and a rejected key all read identically.
-      const errorNote = el("div", "error-note");
-      errorNote.hidden = true;
 
       // Footnote ---------------------------------------------------------------
       const note = el(
@@ -938,7 +818,6 @@
         readout,
         testBtn,
         status,
-        errorNote,
         note,
       );
 
@@ -962,7 +841,6 @@
       refs.datalist = datalist;
       refs.readout = readout;
       refs.status = status;
-      refs.errorNote = errorNote;
       refs.testBtn = testBtn;
       this._refs = refs;
     }
@@ -1056,16 +934,7 @@
 
       // Dropdown only (matches the source app exactly).
       r.select.innerHTML = "";
-      r.select.disabled = this._modelsLoading;
-      if (this._modelsLoading) {
-        // Clearing the list mid-fetch left a dropdown that looked like a server
-        // offering exactly one oddly-named model, which users report as
-        // "only one model". Say what is happening instead and block choosing.
-        const opt = document.createElement("option");
-        opt.value = "";
-        opt.textContent = "Loading models\u2026";
-        r.select.appendChild(opt);
-      } else if (this._models.length === 0) {
+      if (this._models.length === 0) {
         const opt = document.createElement("option");
         opt.value = "";
         opt.textContent = "Type a model id";
@@ -1118,26 +987,15 @@
       r.status.dataset.connected = this._connected ?? "";
       r.status.textContent =
         this._connected === "ok"
-          ? "\u25cf Connected"
+          ? // A reachable server that listed no models must SAY so: a plain
+            // "● Connected" over an empty dropdown is the silent trap — the user
+            // cannot tell "server gave nothing" from "listing broke".
+            this._models.length === 0
+            ? "\u25cf Connected \u2014 the server listed no models"
+            : "\u25cf Connected"
           : this._connected === "err"
             ? "\u25cb Could not connect"
             : "Set a URL and test.";
-      this._updateErrorNote();
-    }
-
-    /**
-     * Paint the "why" line under the status. Hidden whenever the last attempt
-     * actually reached something, so a healthy panel never shows a reason, and
-     * while a retry is running so a stale explanation is not mistaken for the new
-     * result.
-     */
-    _updateErrorNote() {
-      const r = this._refs;
-      if (!r || !r.errorNote) return;
-      const message = this._lastError ? this._lastError.message : "";
-      r.errorNote.hidden = !message || this._testing;
-      r.errorNote.textContent = message;
-      r.errorNote.title = message;
     }
 
     _updateTestButton() {

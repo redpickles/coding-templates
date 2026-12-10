@@ -27,7 +27,7 @@ The UI is optional and framework-neutral: `LlmConnectionManager` is pure logic;
 `ConnectionPanel` is an optional tkinter widget that binds to it. Everything
 persists to a small JSON file (or any `DictStore` you pass in).
 
-@version 0.1.0.0   See llm_connection_manager.md for full documentation.
+@version 0.1.0.1   See README.md for full documentation.
 """
 
 from __future__ import annotations
@@ -53,6 +53,40 @@ def models_url(base_url: str) -> str:
     if base.endswith("/v1"):
         return f"{base}/models"
     return f"{base}/v1/models"
+
+
+def _extract_models(data) -> List[str]:
+    """
+    Pull model ids out of whatever shape the server answered with (mirror of
+    the source app's /api/models extractModels and the JS plugin's version).
+    OpenAI's `{data: [{id}]}` is the contract, but local servers drift: Ollama's
+    native API answers `{models: [{name}]}`, some custom builds answer
+    `{models: ["id"]}` or a bare array. Take `id` (then `name`) from objects,
+    accept plain strings, dedupe and sort — a listing that silently yields
+    NOTHING for a reachable server is the "connected but no model id" trap,
+    so be generous here. `data` may be None (2xx with a non-JSON body).
+    """
+    entries: List = []
+    if isinstance(data, list):
+        entries = data
+    elif isinstance(data, dict):
+        if isinstance(data.get("data"), list):
+            entries = data["data"]
+        elif isinstance(data.get("models"), list):
+            entries = data["models"]
+
+    ids: List[str] = []
+    for entry in entries:
+        if isinstance(entry, str):
+            if entry:
+                ids.append(entry)
+        elif isinstance(entry, dict):
+            if isinstance(entry.get("id"), str) and entry.get("id"):
+                ids.append(entry["id"])
+            elif isinstance(entry.get("name"), str) and entry.get("name"):
+                ids.append(entry["name"])
+
+    return sorted(set(ids))
 
 
 def chat_url(base_url: str) -> str:
@@ -387,28 +421,22 @@ class LlmConnectionManager:
                 body,
                 self._timeout,
             )
-            if not ok or not isinstance(data, dict):
+            # Any 2xx counts as "connected" — even a body we can't parse —
+            # because an unreachable server and a reachable one that lists
+            # nothing are different states (mirrors the source app: the HTTP
+            # status decides ok, _extract_models decides the list).
+            if not ok:
                 return (False, [])
-            models = data.get("models")
-            models = (
-                sorted(m for m in models if isinstance(m, str) and m)
-                if isinstance(models, list)
-                else []
-            )
-            return (True, models)
+            return (True, _extract_models(data))
 
         # Direct mode (the Python default — no CORS restriction in Python).
         headers = {}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         ok, data = self._send("GET", models_url(base_url), headers, None, self._timeout)
-        if not ok or not isinstance(data, dict):
+        if not ok:
             return (False, [])
-        entries = data.get("data") or []
-        models = sorted(
-            e.get("id") for e in entries if isinstance(e, dict) and e.get("id")
-        )
-        return (True, models)
+        return (True, _extract_models(data))
 
     def refresh_models(self, threaded: bool = False) -> List[str]:
         """
@@ -537,12 +565,25 @@ class LlmConnectionManager:
         self._emit("connections", activeConnection=active.to_dict() if active else None)
 
     def test_connection(self) -> bool:
-        """Ping the active server and set the connected status. Repoints nothing."""
+        """
+        Ping the active server through the same _fetch_models_result the model
+        list uses, so the two can never disagree. On success the returned models
+        refill the dropdown (mirrors the source app's handleTest); on failure
+        the current list is left alone.
+        """
         self._testing = True
         ok = False
         try:
-            ok, _ = self._fetch_models_result(*self._active_pair())
+            ok, models = self._fetch_models_result(*self._active_pair())
             self._connected = "ok" if ok else "err"
+            if ok:
+                # Bump the load token so an in-flight threaded refresh can't
+                # overwrite this fresher result, then adopt the models exactly
+                # like refresh_models does once its fetch lands.
+                self._load_token = self._load_token + 1
+                self._models = models
+                self._reconcile_model()
+                self._emit("models", models=self._models, model=self._model)
         except Exception:
             self._connected = "err"
         finally:
@@ -586,6 +627,37 @@ class LlmConnectionManager:
             "activeConnection": active.to_dict() if active else None,
             "model": store.get(f"{prefix}.model"),
         }
+
+    @staticmethod
+    def read_connections(
+        store: Optional[DictStore] = None, prefix: str = DEFAULT_PREFIX
+    ) -> List[Connection]:
+        """
+        Read the saved connection profiles WITHOUT building a live manager (e.g.
+        a chat component that only needs the profile list). Mirrors the browser
+        plugin's LlmConnectionManager.readConnections(prefix): reads only the
+        `<prefix>.connections` key (no legacy seeding), drops entries without a
+        string `id`/`baseUrl`, and repairs a missing name/key. Absent or corrupt
+        data returns []. Pass a custom `store`/`prefix` to isolate several apps.
+        """
+        if store is None:
+            store = JsonStore()
+        p = prefix or DEFAULT_PREFIX
+        raw = store.get(f"{p}.connections")
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except Exception:
+                return []
+        if not isinstance(raw, list):
+            return []
+        conns: List[Connection] = []
+        for c in raw:
+            if isinstance(c, dict) and isinstance(c.get("id"), str) and isinstance(
+                c.get("baseUrl"), str
+            ):
+                conns.append(Connection.from_dict(c))
+        return conns
 
 
 # ---- Optional tkinter panel ------------------------------------------------
@@ -811,7 +883,18 @@ class ConnectionPanel:
         else:
             self._test_btn.config(text="Test connection", state="normal")
         if conn == "ok":
-            self._status.config(text="\u25cf Connected", fg="#37c57d")
+            # A reachable server that listed no models must SAY so: a plain
+            # "● Connected" over an empty dropdown is the silent trap — the
+            # user cannot tell "server gave nothing" from "listing broke".
+            listed = bool(self.mgr.get_state().get("models"))
+            self._status.config(
+                text=(
+                    "\u25cf Connected \u2014 the server listed no models"
+                    if not listed
+                    else "\u25cf Connected"
+                ),
+                fg="#37c57d",
+            )
         elif conn == "err":
             self._status.config(text="\u25cb Could not connect", fg="#ff6b6b")
         else:

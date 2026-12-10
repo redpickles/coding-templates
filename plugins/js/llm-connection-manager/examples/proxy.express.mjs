@@ -19,6 +19,33 @@ function modelsUrl(baseUrl) {
   return `${base}/v1/models`;
 }
 
+// Pull model ids out of whatever shape the server answered with — the same
+// lenient parsing the source app's /api/models route uses: `data`/`models`
+// arrays, `id` then `name` from objects, plain strings, dedupe and sort. A
+// proxy that silently yields NOTHING for a reachable server is the "connected
+// but no model id" trap, so be generous about the shape here.
+function extractModels(data) {
+  let entries = [];
+  if (Array.isArray(data)) {
+    entries = data;
+  } else if (data && typeof data === "object") {
+    if (Array.isArray(data.data)) entries = data.data;
+    else if (Array.isArray(data.models)) entries = data.models;
+  }
+
+  const ids = [];
+  for (const entry of entries) {
+    if (typeof entry === "string") {
+      if (entry) ids.push(entry);
+    } else if (entry && typeof entry === "object") {
+      if (typeof entry.id === "string" && entry.id) ids.push(entry.id);
+      else if (typeof entry.name === "string" && entry.name) ids.push(entry.name);
+    }
+  }
+
+  return [...new Set(ids)].sort();
+}
+
 const app = express();
 app.use(express.json());
 
@@ -35,8 +62,7 @@ app.post("/api/llm/models", async (req, res) => {
     });
     if (!upstream.ok) return res.status(upstream.status).json({ models: [] });
     const data = await upstream.json();
-    const models = (data.data ?? []).map((m) => m.id).filter(Boolean).sort();
-    res.json({ models });
+    res.json({ models: extractModels(data) });
   } catch {
     res.json({ models: [] });
   }

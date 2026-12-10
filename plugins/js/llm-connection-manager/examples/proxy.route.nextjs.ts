@@ -13,14 +13,14 @@ export const dynamic = "force-dynamic";
 export const fetchCache = "force-no-store";
 
 // OpenAI-compatible model endpoint for a base URL that may or may not carry /v1.
-function modelsUrl(baseUrl) {
+function modelsUrl(baseUrl: string): string {
   const base = baseUrl.trim().replace(/\/+$/, "");
   if (base.endsWith("/v1")) return `${base}/models`;
   return `${base}/v1/models`;
 }
 
-export async function POST(request) {
-  let body;
+export async function POST(request: Request) {
+  let body: { baseUrl?: string; apiKey?: string };
   try {
     body = await request.json();
   } catch {
@@ -45,14 +45,42 @@ export async function POST(request) {
       return Response.json({ models: [] }, { status: res.status });
     }
 
-    const data = await res.json();
-    const models = (data.data ?? [])
-      .map((m) => m.id)
-      .filter(Boolean)
-      .sort();
+    const data: unknown = await res.json();
 
-    return Response.json({ models });
+    return Response.json({ models: extractModels(data) });
   } catch {
     return Response.json({ models: [] });
   }
+}
+
+// Pull model ids out of whatever shape the server answered with — the same
+// lenient parsing the source app's /api/models route uses. OpenAI's
+// `{data: [{id}]}` is the contract, but local servers drift: Ollama's native
+// API answers `{models: [{name}]}`, some custom builds answer
+// `{models: ["id"]}` or a bare array of strings/objects. Take `id` (then
+// `name`) from objects, accept plain strings, dedupe and sort — a proxy that
+// silently yields NOTHING for a reachable server is the "connected but no
+// model id" trap, so be generous about the shape here.
+function extractModels(data: unknown): string[] {
+  let entries: unknown[] = [];
+  if (Array.isArray(data)) {
+    entries = data;
+  } else if (data && typeof data === "object") {
+    const obj = data as Record<string, unknown>;
+    if (Array.isArray(obj.data)) entries = obj.data;
+    else if (Array.isArray(obj.models)) entries = obj.models;
+  }
+
+  const ids: string[] = [];
+  for (const entry of entries) {
+    if (typeof entry === "string") {
+      if (entry) ids.push(entry);
+    } else if (entry && typeof entry === "object") {
+      const { id, name } = entry as { id?: unknown; name?: unknown };
+      if (typeof id === "string" && id) ids.push(id);
+      else if (typeof name === "string" && name) ids.push(name);
+    }
+  }
+
+  return [...new Set(ids)].sort();
 }
