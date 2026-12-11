@@ -1,4 +1,4 @@
-version 1.0.10
+version 1.0.11
 
 # Coding & Documentation Guidelines
 
@@ -28,10 +28,11 @@ Maintain `ai_state.md` in the project root as compact working memory for a futur
 
 ## 4. Version Control & Commit Messages
 - **Never create commits automatically.** Leave all committing to the user. Unless the user explicitly asks, do not commit, stage, amend, or alter the Git index.
-- After each successful, meaningful code update, provide a suggested commit message as plain text that the user can copy and use. Do not provide Git commands.
+- After each successful, meaningful code update, include a `Suggested commit message` section near the end of the response.
+- Format it consistently with a plain heading `Suggested commit message` followed on the next line by a fenced code block (` ``` `) containing the commit subject on a single line (no extra commentary, bullets, or numbers inside the block) so it renders in a copyable box and parses reliably.
 - Use concise, descriptive commit messages in the imperative mood (e.g., `Fix image loading on startup`) unless the project has an established convention.
 - Base the message on changes actually made, not intended changes. Do not suggest a commit message for unsuccessful or unapplied changes.
-- If multiple independent changes were made, suggest separate commit messages when that improves clarity.
+- If multiple independent changes were made, list each suggested commit message on its own line inside the same fenced block (one subject per line, no numbering or bullets).
 
 ## 5. Verification & Session Wrap-up
 - Inspect relevant source files, configuration, entrypoints, and existing changes before editing or documenting behavior.
