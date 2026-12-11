@@ -1,0 +1,8 @@
+What it does:
+It subscribes to OpenCode 2.x events (job finished, error, interrupted, or permission/input needed) and sends a push notification to your phone via ntfy.sh. It uses an atomic lockfile in your Windows Temp folder with a 3-second cooldown so OpenCode's background workers don't send duplicate alerts.
+
+Where to save it:
+Save it as C:\Users\hanze\.config\opencode\plugins\ntfy-notify.js (with your-exact-topic-name replaced by your actual ntfy topic, and without any old third-party ntfy plugin listed in opencode.json).
+
+How to run it:
+You don't run it manually. OpenCode automatically loads and runs any .js file in its plugins folder on startup—just fully restart OpenCode whenever you edit the file.
