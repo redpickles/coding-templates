@@ -12,7 +12,7 @@ Unlike the browser plugin it is **framework-neutral**: `LlmConnectionManager` is
 pure logic you can drop into any Python app, and `ConnectionPanel` is an *optional*
 **tkinter** widget that binds to it. A headless/CLI path works with no display.
 
-Version **0.1.0.1**. Files:
+Version **0.1.0.2**. Files:
 
 | File | What it is |
 | --- | --- |
@@ -216,13 +216,19 @@ http://host:11434/v1     -> http://host:11434/v1/models
 
 ## Transport
 
-`_fetch_models_result(base_url, api_key) -> (ok, models)` serves **both** the model
-list and Test connection, so they can never disagree:
+`_fetch_models_result(base_url, api_key) -> (ok, models, loaded)` serves **both** the
+model list and Test connection, so they can never disagree:
 
 - **Proxy mode** (`proxy_url` set): `POST { baseUrl, apiKey? }` → reads
-  `{ models: string[] }`.
+  `{ models: string[], loaded?: string }`.
 - **Direct mode** (default): `GET models_url(base)` with a `Bearer` header only
   when a key exists.
+
+`loaded` names the server's currently loaded model when it reports one (Unsloth
+marks entries `loaded: true` / `status.value: "loaded"`; a proxy may answer a
+top-level `loaded` id). Unlike the JS port — which reads it only from proxy
+answers — Python extracts it from both, so the auto-pick (see *Model
+reconciliation*) works on the default direct path too.
 
 The model list is extracted leniently (`_extract_models`): OpenAI's
 `{data: [{id}]}` is the contract, but local servers drift — Ollama's native API
@@ -246,7 +252,11 @@ unreachable server and a reachable one that lists nothing are different states.
   so a field blanked mid-rename never bakes `localhost` in.
 - **Model reconciliation.** When a **non-empty** list arrives and the current
   model isn't in it, fall back to the first offered id. An **empty** list leaves
-  the choice alone, so a hand-typed id survives.
+  the choice alone, so a hand-typed id survives. Add, Save, switch, delete and
+  `test_connection()` pass `prefer_loaded`: when the server reports a loaded
+  model (Unsloth marks `loaded: true`), that model is auto-selected over the
+  saved one — a manual pick still stands until the next switch or test.
+  `refresh_models()` keeps the saved choice by default (`prefer_loaded=False`).
 - **A model list is not a list of chatable models.** Some servers (Unsloth
   Studio) list every model they have *downloaded* and return 404 for any that is
   not currently loaded, unless a "Switch model by request" option is on.
@@ -256,7 +266,8 @@ unreachable server and a reachable one that lists nothing are different states.
   remove models that become chatable the moment the option is on, and the source
   app lists everything it is given.
 - **Auto model reload.** Add / Save / Switch / Delete each reload the active
-  connection's model list, mirroring the source app's fetch effect and the JS
+  connection's model list (with `prefer_loaded`, matching the JS port's
+  `_loadModels(true)`), mirroring the source app's fetch effect and the JS
   element. A switch therefore never leaves the dropdown showing the previous
   server's list. Controlled by `auto_refresh_models` (on) and
   `auto_refresh_threaded` (off by default so scripts stay synchronous; the

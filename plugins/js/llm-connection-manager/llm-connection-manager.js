@@ -27,7 +27,7 @@
  * script (it also publishes `globalThis.LlmConnectionManager` so a harness can
  * read saved config without ever mounting the element).
  *
- * @version 0.1.0.0   See README.md for full documentation.
+ * @version 0.1.0.1   See README.md for full documentation.
  */
 
 (function () {
@@ -71,6 +71,28 @@
     }
 
     return [...new Set(ids)].sort();
+  }
+
+  // The id of the model the server currently has loaded, when it reports one.
+  // Unsloth marks entries with `loaded: true` / `status.value === "loaded"`;
+  // a proxy may also answer a top-level `loaded` id directly. Used to auto-pick
+  // the server's loaded model on connection switches and test; null when no
+  // model is loaded (or the server does not say), so the saved choice stands.
+  function loadedFrom(data) {
+    if (data && typeof data === "object" && typeof data.loaded === "string") return data.loaded;
+    let entries = [];
+    if (Array.isArray(data)) entries = data;
+    else if (data && typeof data === "object") {
+      if (Array.isArray(data.data)) entries = data.data;
+      else if (Array.isArray(data.models)) entries = data.models;
+    }
+    for (const entry of entries) {
+      if (entry && typeof entry === "object") {
+        if (entry.loaded === true) return entry.id || null;
+        if (entry.status && entry.status.value === "loaded") return entry.id || null;
+      }
+    }
+    return null;
   }
 
   // Short human label for a connection seeded from a bare URL: its host, so
@@ -283,6 +305,7 @@
       /** @type {string} */ this._activeConnectionId = "";
       /** @type {string|null} */ this._model = null;
       /** @type {string[]} */ this._models = [];
+      /** @type {string|null} */ this._loaded = null;
       /** @type {"ok"|"err"|null} */ this._connected = null;
       /** @type {boolean} */ this._testing = false;
 
@@ -478,7 +501,7 @@
           });
           if (!res.ok) return { ok: false, models: [] };
           const data = await res.json().catch(() => null);
-          return { ok: true, models: extractModels(data) };
+          return { ok: true, models: extractModels(data), loaded: loadedFrom(data) };
         } catch {
           return { ok: false, models: [] };
         }
@@ -507,18 +530,21 @@
      * Reload the model list for the active connection. Mirrors the source app's
      * model-fetch effect: it clears the list first (so a server that fails
      * mid-switch shows no stale options), then reconciles the selected model.
+     * `preferLoaded` selects the server's loaded model when it reports one
+     * (connection switches and tests use it); the default keeps the saved choice.
      */
-    _loadModels() {
+    _loadModels(preferLoaded = false) {
       const token = ++this._modelLoadToken;
       this._models = [];
       this._updateModelSelect();
 
       const { baseUrl, apiKey } = this._activePair();
-      this._fetchModelsResult(baseUrl, apiKey).then(({ models }) => {
+      this._fetchModelsResult(baseUrl, apiKey).then(({ models, loaded }) => {
         if (token !== this._modelLoadToken) return; // a newer load won
         this._models = models;
+        this._loaded = loaded;
         this._updateModelSelect();
-        this._reconcileModel();
+        this._reconcileModel(preferLoaded);
         this._emit("models", { models: this._models, model: this._model });
       });
     }
@@ -527,12 +553,18 @@
      * Keep the selected model valid for the active server. `model` is one global
      * choice, so pointing the app at another machine — or that machine swapping
      * which model it has loaded — leaves it naming an id this server never
-     * serves. Once a non-empty list arrives, if the current choice is NOT in it,
-     * jump to the first model the server offers. An empty list leaves the choice
-     * alone, so a hand-typed id survives.
+     * serves. With `preferLoaded`, the server's loaded model wins when it is in
+     * the list (the loaded model is the one the user set up on that machine).
+     * Otherwise the saved choice stands if the list has it; an empty list leaves
+     * the choice alone, so a hand-typed id survives.
      */
-    _reconcileModel() {
+    _reconcileModel(preferLoaded = false) {
       if (this._models.length === 0) return;
+      if (preferLoaded && this._loaded && this._models.includes(this._loaded)) {
+        if (this._model === this._loaded) return;
+        this._setModel(this._loaded);
+        return;
+      }
       if (this._model !== null && this._models.includes(this._model)) return;
       this._setModel(this._models[0]);
     }
@@ -577,7 +609,7 @@
       this._persist();
       this._syncFieldsFromActive();
       this._update();
-      this._loadModels();
+      this._loadModels(true);
       this._emit("active", { activeConnection: this.getActiveConnection() });
     }
 
@@ -602,7 +634,7 @@
       this._persist();
       this._syncFieldsFromActive();
       this._update();
-      this._loadModels();
+      this._loadModels(true);
       this._emit("connections", { activeConnection: this.getActiveConnection() });
     }
 
@@ -637,7 +669,7 @@
       this._persist();
       this._syncFieldsFromActive();
       this._update();
-      this._loadModels();
+      this._loadModels(true);
       this._emit("connections", { activeConnection: this.getActiveConnection() });
     }
 
@@ -657,7 +689,7 @@
       this._persist();
       this._syncFieldsFromActive();
       this._update();
-      this._loadModels();
+      this._loadModels(true);
       this._emit("connections", { activeConnection: this.getActiveConnection() });
     }
 
@@ -674,7 +706,7 @@
       let ok = false;
       try {
         const { baseUrl, apiKey } = this._activePair();
-        const { ok: answered, models } = await this._fetchModelsResult(baseUrl, apiKey);
+        const { ok: answered, models, loaded } = await this._fetchModelsResult(baseUrl, apiKey);
         ok = answered;
         this._connected = ok ? "ok" : "err";
         if (ok) {
@@ -683,8 +715,9 @@
           // does once its fetch lands.
           this._modelLoadToken++;
           this._models = models;
+          this._loaded = loaded;
           this._updateModelSelect();
-          this._reconcileModel();
+          this._reconcileModel(true);
           this._emit("models", { models: this._models, model: this._model });
         }
       } catch {

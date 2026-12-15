@@ -8,7 +8,7 @@ switch / delete flow, the same **Model-id dropdown**, the same **Test connection
 button and status line, and the same **currently-connected-model** readout — all in
 one file that drops into any app with no build step and minimal configuration.
 
-Version **0.1.0.0**. Files:
+Files:
 
 | File | What it is |
 | --- | --- |
@@ -70,8 +70,9 @@ If your LLM server already answers cross-origin requests (CORS open — e.g.
   dropdown uses and shows `● Connected` / `○ Could not connect` /
   `Set a URL and test.` A server that answers but listed no models says so
   explicitly: `● Connected — the server listed no models`. On success the
-  returned models refill the dropdown; on failure the list is left alone. It does
-  **not** switch or rewrite anything.
+  returned models refill the dropdown; on failure the list is left alone. When the
+  server reports a loaded model, that model is auto-selected (see *Model
+  reconciliation*). It does **not** switch or rewrite the connection itself.
 - **Currently connected model** — `show-model` renders the readout
   (`Connected: <id>` / `Not connected`). Programmatically, `getModel()` always
   returns the id.
@@ -85,7 +86,7 @@ If your LLM server already answers cross-origin requests (CORS open — e.g.
 
 | Attribute | Default | Meaning |
 | --- | --- | --- |
-| `proxy-url` | *(empty)* | Endpoint used to list/test models. When set, the element POSTs `{ baseUrl, apiKey? }` there and reads `{ models: string[] }` (see proxy contract below). When empty, it fetches the server directly (needs CORS). |
+| `proxy-url` | *(empty)* | Endpoint used to list/test models. When set, the element POSTs `{ baseUrl, apiKey? }` there and reads `{ models: string[], loaded?: string }` (see proxy contract below). When empty, it fetches the server directly (needs CORS). |
 | `storage-prefix` | `chatbox` | Namespace for the `localStorage` keys, so several apps can share one browser without colliding. |
 | `default-base-url` | `http://localhost:11434` | Used when nothing is saved and when a blank URL is submitted. |
 | `show-model` | *(off)* | Boolean. Show the current-model readout. |
@@ -157,7 +158,9 @@ headers. The proxy runs on your **app's own origin**, forwards the request
 server-side (where CORS doesn't apply), and returns the model list.
 
 - Request the element sends: `POST` → `{ baseUrl, apiKey?: string }`
-- Response the element expects: `{ models: string[] }`
+- Response the element expects: `{ models: string[] }`, optionally with
+  `loaded: string | null` naming the server's currently loaded model (used to
+  auto-pick it on switch/test; see *Model reconciliation* below)
 - Any non-2xx is treated as "not connected" (empty list).
 
 Ready-made proxies:
@@ -241,7 +244,11 @@ plugin should preserve them:
   machine (or a server that swaps which model it has loaded) can leave it naming an
   id that machine never serves. When a **non-empty** list arrives and the current
   model is not in it, the element jumps to the first model offered. An **empty**
-  list leaves the choice alone, so a hand-typed id survives. See `_reconcileModel`.
+  list leaves the choice alone, so a hand-typed id survives. Add, Save, switch,
+  delete and Test connection pass `preferLoaded`: when the server reports a loaded
+  model (Unsloth marks `loaded: true`), that model is auto-selected over the saved
+  one — a manual pick still stands until the next switch or test. See
+  `_reconcileModel`.
 - **A model list is not a list of chatable models.** Some servers (Unsloth
   Studio) list every model they have *downloaded* and reject chat requests for
   any that is not currently loaded, unless a "Switch model by request" option is
@@ -260,7 +267,7 @@ plugin should preserve them:
 - **Blank-name rejection.** Add and Save ignore a blank/whitespace name. No
   nameless profiles.
 - **Auto model reload on every change.** Add, Save, switch and delete each call
-  `_loadModels()` immediately — the element's version of the source app's
+  `_loadModels(true)` immediately — the element's version of the source app's
   model-fetch effect keyed on the active connection. A switch therefore never
   leaves the dropdown showing the previous server's models. Keep this if you
   restructure: hosts rely on it, and the Python port mirrors it

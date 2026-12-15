@@ -27,7 +27,7 @@ The UI is optional and framework-neutral: `LlmConnectionManager` is pure logic;
 `ConnectionPanel` is an optional tkinter widget that binds to it. Everything
 persists to a small JSON file (or any `DictStore` you pass in).
 
-@version 0.1.0.1   See README.md for full documentation.
+@version 0.1.0.2   See README.md for full documentation.
 """
 
 from __future__ import annotations
@@ -87,6 +87,35 @@ def _extract_models(data) -> List[str]:
                 ids.append(entry["name"])
 
     return sorted(set(ids))
+
+
+def loaded_from(data) -> Optional[str]:
+    """
+    The id of the model the server currently has loaded, when it reports one
+    (mirror of the JS plugin's loadedFrom). Unsloth marks entries with
+    `loaded: true` / `status.value === "loaded"`; a proxy may also answer a
+    top-level `loaded` id directly. Used to auto-pick the server's loaded
+    model on connection switches and test; None when no model is loaded (or
+    the server does not say), so the saved choice stands.
+    """
+    if isinstance(data, dict) and isinstance(data.get("loaded"), str):
+        return data["loaded"]
+    entries: List = []
+    if isinstance(data, list):
+        entries = data
+    elif isinstance(data, dict):
+        if isinstance(data.get("data"), list):
+            entries = data["data"]
+        elif isinstance(data.get("models"), list):
+            entries = data["models"]
+    for entry in entries:
+        if isinstance(entry, dict):
+            if entry.get("loaded") is True:
+                return entry.get("id") or None
+            status = entry.get("status")
+            if isinstance(status, dict) and status.get("value") == "loaded":
+                return entry.get("id") or None
+    return None
 
 
 def chat_url(base_url: str) -> str:
@@ -287,6 +316,7 @@ class LlmConnectionManager:
         self._active_connection_id: str = ""
         self._model: Optional[str] = None
         self._models: List[str] = []
+        self._loaded: Optional[str] = None
         self._connected: Optional[str] = None  # "ok" | "err" | None
         self._testing: bool = False
         # Monotonic token so a stale (threaded) model load can't overwrite a
@@ -401,11 +431,16 @@ class LlmConnectionManager:
         return self._connected
 
     # ---- transport (list + test share one code path) -----------------------
-    def _fetch_models_result(self, base_url: str, api_key: str) -> Tuple[bool, List[str]]:
+    def _fetch_models_result(
+        self, base_url: str, api_key: str
+    ) -> Tuple[bool, List[str], Optional[str]]:
         """
         Fetch the model list for a base URL — through the proxy when configured,
-        or directly at the server otherwise. Returns (ok, models) so Test
-        connection and the dropdown can never disagree about reachability.
+        or directly at the server otherwise. Returns (ok, models, loaded) so Test
+        connection and the dropdown can never disagree about reachability. Unlike
+        the JS port — which reads `loaded` only from proxy answers — Python also
+        extracts it from direct answers, so the auto-pick works on the default
+        direct path too.
         """
         if self.proxy_url:
             body = json.dumps(
@@ -426,8 +461,8 @@ class LlmConnectionManager:
             # nothing are different states (mirrors the source app: the HTTP
             # status decides ok, _extract_models decides the list).
             if not ok:
-                return (False, [])
-            return (True, _extract_models(data))
+                return (False, [], None)
+            return (True, _extract_models(data), loaded_from(data))
 
         # Direct mode (the Python default — no CORS restriction in Python).
         headers = {}
@@ -435,14 +470,17 @@ class LlmConnectionManager:
             headers["Authorization"] = f"Bearer {api_key}"
         ok, data = self._send("GET", models_url(base_url), headers, None, self._timeout)
         if not ok:
-            return (False, [])
-        return (True, _extract_models(data))
+            return (False, [], None)
+        return (True, _extract_models(data), loaded_from(data))
 
-    def refresh_models(self, threaded: bool = False) -> List[str]:
+    def refresh_models(self, threaded: bool = False, prefer_loaded: bool = False) -> List[str]:
         """
         Reload the model list for the active connection. Mirrors the source's
         model-fetch effect: clears first, then reconciles the selected model.
-        Set threaded=True to keep a GUI responsive (worker thread + token guard).
+        `prefer_loaded` selects the server's loaded model when it reports one
+        (connection switches and tests use it); the default keeps the saved
+        choice. Set threaded=True to keep a GUI responsive (worker thread +
+        token guard).
         """
         token = self._load_token = self._load_token + 1
         self._models = []
@@ -451,38 +489,49 @@ class LlmConnectionManager:
             base, key = self._active_pair()
 
             def work():
-                _, models = self._fetch_models_result(base, key)
+                _, models, loaded = self._fetch_models_result(base, key)
                 if token != self._load_token:
                     return
                 self._models = models
-                self._reconcile_model()
+                self._loaded = loaded
+                self._reconcile_model(prefer_loaded)
                 self._emit("models", models=self._models, model=self._model)
 
             threading.Thread(target=work, daemon=True).start()
             return []
 
-        _, models = self._fetch_models_result(*self._active_pair())
+        _, models, loaded = self._fetch_models_result(*self._active_pair())
         self._models = models
-        self._reconcile_model()
+        self._loaded = loaded
+        self._reconcile_model(prefer_loaded)
         self._emit("models", models=self._models, model=self._model)
         return list(self._models)
 
     def _auto_refresh(self) -> None:
         """
         Reload the active connection's model list after any change that could
-        alter it (add / switch / save / delete). Mirrors the source app's
-        effect; the browser port does the same inside each of those methods.
+        alter it (add / switch / save / delete), preferring the server's loaded
+        model when it reports one — the same `prefer_loaded` the JS port passes
+        to `_loadModels(true)` in each of those methods.
         """
         if self.auto_refresh_models:
-            self.refresh_models(threaded=self.auto_refresh_threaded)
+            self.refresh_models(threaded=self.auto_refresh_threaded, prefer_loaded=True)
 
-    def _reconcile_model(self) -> None:
+    def _reconcile_model(self, prefer_loaded: bool = False) -> None:
         """
-        Keep the selected model valid for the active server. A non-empty list that
-        lacks the current choice falls back to the first offered id; an empty list
-        leaves the choice alone, so a hand-typed id survives.
+        Keep the selected model valid for the active server. With
+        `prefer_loaded`, the server's loaded model wins when it is in the list
+        (the loaded model is the one the user set up on that machine). Otherwise
+        the saved choice stands if the list has it; a non-empty list that lacks
+        it falls back to the first offered id; an empty list leaves the choice
+        alone, so a hand-typed id survives.
         """
         if not self._models:
+            return
+        if prefer_loaded and self._loaded and self._loaded in self._models:
+            if self._model == self._loaded:
+                return
+            self.set_model(self._loaded)
             return
         if self._model is not None and self._model in self._models:
             return
@@ -574,7 +623,7 @@ class LlmConnectionManager:
         self._testing = True
         ok = False
         try:
-            ok, models = self._fetch_models_result(*self._active_pair())
+            ok, models, loaded = self._fetch_models_result(*self._active_pair())
             self._connected = "ok" if ok else "err"
             if ok:
                 # Bump the load token so an in-flight threaded refresh can't
@@ -582,7 +631,8 @@ class LlmConnectionManager:
                 # like refresh_models does once its fetch lands.
                 self._load_token = self._load_token + 1
                 self._models = models
-                self._reconcile_model()
+                self._loaded = loaded
+                self._reconcile_model(True)
                 self._emit("models", models=self._models, model=self._model)
         except Exception:
             self._connected = "err"
