@@ -1,4 +1,4 @@
-version 1.0.12
+version 1.0.13
 
 # Coding & Documentation Guidelines
 
@@ -28,11 +28,13 @@ Maintain `ai_state.md` in the project root as compact working memory for a futur
 
 ## 4. Version Control & Commit Messages
 - **Never create commits automatically.** Leave all committing to the user. Unless the user explicitly asks, do not commit, stage, amend, or alter the Git index.
+- **Check Git state before suggesting a message:** If the project does not use Git, skip this check and summarize all changes made across the current session. Otherwise, run a quick read-only check (`git log -1 --format=%B` if commits exist, and `git status -s`) before drafting the message:
+  - **Avoid repeating the last commit:** Read the full previous commit message (`%B`) and ensure the new suggestion does not duplicate what was already committed.
+  - **Accumulate uncommitted changes:** If uncommitted changes from earlier turns (or pre-existing working tree edits) are present, summarize **all current uncommitted changes** rather than only the latest edit. Combine related edits into one broader subject line, or list distinct changes on separate lines inside the fenced block (one subject per line, no bullets or numbers).
 - After each successful, meaningful code update, include a `Suggested commit message` section at the end of the response (even if the project does not use Git).
-- Format it consistently with a plain heading `Suggested commit message` followed on the next line by a fenced code block (` ``` `) containing the commit subject on a single line (no extra commentary, bullets, or numbers inside the block) so it renders in a copyable box and parses reliably.
+- Format it consistently with a plain heading `Suggested commit message` followed on the next line by a fenced code block (` ``` `) containing only the commit message line(s) (no extra commentary, bullets, or numbers inside the block) so it renders in a copyable box and parses reliably.
 - Use concise, descriptive commit messages in the imperative mood (e.g., `Fix image loading on startup`) unless the project has an established convention.
 - Base the message on changes actually made, not intended changes. Do not suggest a commit message for unsuccessful or unapplied changes.
-- If multiple independent changes were made, list each suggested commit message on its own line inside the same fenced block (one subject per line, no numbering or bullets).
 
 ## 5. Verification & Session Wrap-up
 - Inspect relevant source files, configuration, entrypoints, and existing changes before editing or documenting behavior.
