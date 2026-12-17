@@ -1,6 +1,6 @@
 # Web Search for Chat Apps on OpenAI-Compatible LLM Servers
 
-Version 1.0.1
+Version 1.1.0
 
 A self-contained spec of the "let the model search the live web" feature, extracted from a
 working app so it can be reimplemented in any chat app that talks to a local/localhost
@@ -145,10 +145,11 @@ Strict OpenAI-compatible servers 400-reject any field they don't know. So:
 - A memo `searchRejected: Set<string>` keyed `` `${baseUrl} ${model ?? ""}` ``
   (keyed per model too: a server may refuse the knobs for one model but not another).
 - Effective ask = `webSearch === true && !searchRejected.has(key)`.
-- If the upstream call is not ok, **replay the identical request dropping one knob-kind at a
-  time**, in order: (1) without the search fields + note, (2) without thinking knobs, (3) plain.
-  The **first replay that succeeds** names what this pair cannot be given: if it succeeded
-  without search → `searchRejected.add(key)`. Later messages pay one POST. A pair that fails
+- If the upstream call is not ok, **replay the identical request dropping one optional
+  knob-group at a time** — search fields + note first, then any other optional knobs your app
+  sends (thinking knobs, for instance), plain request last. The **first replay that succeeds**
+  names what this pair cannot be given: if it succeeded without search →
+  `searchRejected.add(key)`. Later messages pay one POST. A pair that fails
   everything is memoized as rejecting both kinds at once.
 - Only an all-knobs-dropped bounce is a real error, and the **first** rejection's body text is
   what you show the user (it usually names the offending parameter; replayed failures only
@@ -166,8 +167,10 @@ These servers' tool loops are largely **invisible**: the tool result is injected
 unlocks reports it. Three proofs exist, one per server family — detect hard evidence, never
 trust the flag:
 
-1. **Tool-event line** (Dialect A hosts): an SSE line that is not `data:` but starts with
-   `event:` and matches `/tool/i` (Unsloth streams custom `event: tool_result` lines).
+1. **Tool line** (Dialect A hosts): an SSE line that is not `data:` and matches `/tool/i` —
+   both `event:` lines and `:` comment heartbeats count (Unsloth Studio streams
+   `: tool-heartbeat` comments during tool execution, not `event:` lines; plain
+   `: keep-alive` liveness comments don't match and are skipped).
 2. **Prompt-token jump** (both dialects): a usage chunk whose `usage.prompt_tokens` jumps far
    above what you sent:
 
@@ -182,18 +185,28 @@ trust the flag:
    - Observed live: ~180-token prompt → 5,776 prompt tokens when the search ran (llama-server
      host); 1.9k → 5.2k for a one-line question (MCP-loop host). The 1.35× + 400 threshold
      mirrors the reference implementation; keep it.
+   - **Secondary signal only on big contexts**: the baseline scales with what you sent, so a
+     16 000-char note context (~4 500 tokens) raises `expectedTokens` enough that a couple of
+     scraped pages barely clear the threshold. On Dialect-A hosts the tool-line detector
+     (proof 1) is primary; the token jump is the backstop for hosts that emit no tool lines.
 3. **Tool-activity chunks** (Dialect B hosts): the MCP-loop host writes its tool loop's progress
    as extra SSE chunks with a **top-level** field (`start` / `call` / `result` / `limit`, never
    model text); an `event:"result"` that came back `ok` is that server's own proof a tool ran.
-   It lands **before the first text byte**, so the chip can light during the wait. The waits
-   between rounds arrive as `: keep-alive` comment lines, which a `data:`-only parser skips.
+   It lands **before the first text byte**, so the chip can light during the wait. Waits
+   between rounds arrive as `: keep-alive` comment lines: a `data:`-only parser skips them for
+   *content*, but the line loop should still *scan* non-`data:` lines for `/tool/i` (proof 1) —
+   that is where Dialect-A heartbeats live.
 
-Gate each detector on its own family (the token-jump and event-line detectors only when this
+Gate each detector on its own family (the token-jump and tool-line detectors only when this
 turn carried the search fields; the activity-chunk detector only on the dialect that writes
-those chunks), so no server is ever tested with another server's proof.
+those chunks), so no server is ever tested with another server's proof. Evidence is not
+required to arrive before the first text byte: Dialect-A heartbeats landed mid-stream in
+observation, so the marker protocol stamps the message whenever the first proof shows up —
+the chip may light during the reply.
 
-Rule: search ran iff a `…tool…` event line, a prompt-token jump, or an activity-chunk result
-appeared. A searched-but-no-evidence turn gets no credit — better a missed chip than a fake one.
+Rule: search ran iff a `…tool…` line (event or comment), a prompt-token jump, or an
+activity-chunk result appeared. A searched-but-no-evidence turn gets no credit — better a
+missed chip than a fake one.
 
 ## The marker protocol (proxy → client, one shared text stream)
 
@@ -243,6 +256,12 @@ to the captured thinking, never to an empty bubble.
 
 ## Portability checklist for a new app
 
+0. **Dump the raw SSE on your target server before writing any detector.** Send one minimal
+   Dialect-A request (`enable_tools` + note + `stream_options.include_usage`) and print every
+   raw line, searching for `/tool/i`. The evidence formats below are empirical and differ
+   between server *builds*, not just families — this 15-line script tells you which proof your
+   server actually emits (it caught a real bug: current Unsloth emits `: tool-heartbeat`
+   comments, not `event:` lines).
 1. Add a global persisted `webSearch` boolean (default **false**) to your settings, with a UI
    toggle; plus a per-request force flag if you have any one-shot "search this" flow.
 2. Send it in the client→proxy body; on the proxy, fingerprint the server family with a
@@ -255,9 +274,10 @@ to the captured thinking, never to an empty bubble.
    header when present.
 4. Implement the 400-replay cascade + `(baseUrl, model)` rejection memo, and remember which
    combination actually succeeded.
-5. Implement the evidence detectors (tool-event line + prompt-token jump + tool-activity
-   chunks), each gated on its own server family and on "this turn carried the search fields",
-   with `stream_options.include_usage` on.
+5. Implement the evidence detectors (tool line + prompt-token jump + tool-activity chunks),
+   each gated on its own server family and on "this turn carried the search fields",
+   with `stream_options.include_usage` on — and verify their shape against the raw dump from
+   step 0.
 6. Emit one `\u0001` byte on evidence; client strips it, stamps `searched: true` on the
    assistant message, persists it, shows a chip.
 7. Replay zero-character turns once with a toolless ask (`tool_choice: "none"` + plain-text
@@ -281,6 +301,10 @@ to the captured thinking, never to an empty bubble.
 - Forgetting `stream_options.include_usage` makes a ran-or-not search literally invisible on
   llama-server hosts (they give no other evidence).
 - Trusting the toggle instead of evidence → chip lies on servers that ignore the fields.
+- **Non-determinism is not a bug**: with tools offered, a small model may search on one turn
+  (observed: 27 s, real results) and answer from memory on the next (1.7 s, "I searched the
+  web" with no tool call). The memory turn correctly gets no chip — don't "fix" it by
+  trusting claims or silently retrying.
 - `expectedTokens` must include the note's characters, and only for turns where the note rode.
 - Rejections are per (baseUrl, model): memoize both. The dialect probe is per (baseUrl, apiKey)
   — a server can gain MCP tools without the app knowing.
