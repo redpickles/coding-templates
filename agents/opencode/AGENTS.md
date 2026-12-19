@@ -1,4 +1,4 @@
-version 1.0.14
+version 1.0.16
 
 # Coding & Documentation Guidelines
 
@@ -29,10 +29,10 @@ Maintain `ai_state.md` in the project root as compact working memory for a futur
 ## 4. Version Control & Commit Messages
 - **Never create commits automatically.** Leave all committing to the user. Unless the user explicitly asks, do not commit, stage, amend, or alter the Git index.
 - After each successful, meaningful code update, include a `Suggested commit message` section at the end of the response (even if the project does not use Git). **Follow this exact two-step sequence:**
-  1. **MANDATORY Git state check (do not skip if a `.git` folder exists):** Before writing the `Suggested commit message` section, you **must** execute a read-only shell check (`git log -1 --format=%B` if commits exist, and `git status -s`) to inspect the current repository state. *(Only skip this tool call if the project has no Git repository; in that case, summarize all changes made across the current session.)*
-     - **Avoid repeating the last commit:** Compare against the full previous commit message (`%B`) and ensure the new suggestion does not duplicate what was already committed.
-     - **Accumulate uncommitted changes:** If uncommitted changes from earlier turns or pre-existing working tree edits are shown in `git status -s`, summarize **all current uncommitted changes** together—not just your latest edit. Combine related edits into one broader subject line, or list distinct changes on separate lines inside the fenced block (one subject per line, no bullets or numbers).
-  2. **Draft and format the message:** Output a plain heading `Suggested commit message` followed on the next line by a fenced code block (` ``` `) containing only the commit message line(s) (no extra commentary, bullets, or numbers inside the block) so it renders in a copyable box and parses reliably.
+  1. **MANDATORY Git state check (do not skip if a `.git` folder exists):** Immediately before writing the `Suggested commit message` section, run **both** `git log -1 --format=%B` and `git status -s` in a single read-only tool call. Working-tree status alone cannot reveal that the last commit changed between turns — never skip the log check just because status looks unchanged. **Run this check immediately before writing the suggestion — not earlier in the turn — because the user may commit between checks, making an earlier check stale.** Draft the suggestion from the current repo state, not from session memory. *(Only skip this tool call if the project has no Git repository; in that case, summarize all changes made across the current session.)*
+    - **Avoid repeating the last commit:** Compare against the full previous commit message (`%B`) and ensure the new suggestion does not duplicate what was already committed. **If the last commit already covers work from earlier in the session, drop that work from the suggestion.**
+    - **Accumulate uncommitted changes:** If uncommitted changes from earlier turns or pre-existing working tree edits are shown in `git status -s`, summarize **all current uncommitted changes** together—not just your latest edit. Combine related edits into one broader subject line, or list distinct changes on separate lines inside the fenced block (one subject per line, no bullets or numbers).
+  2. **Draft and format the message:** Output a plain heading `Suggested commit message` followed on the next line by a fenced code block (``` containing only the commit message line(s) (no extra commentary, bullets, or numbers inside the block) so it renders in a copyable box and parses reliably.
 - Use concise, descriptive commit messages in the imperative mood (e.g., `Fix image loading on startup`) unless the project has an established convention.
 - Base the message on changes actually made, not intended changes. Do not suggest a commit message for unsuccessful or unapplied changes.
 
