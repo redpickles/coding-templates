@@ -1,0 +1,2 @@
+Enforce apps to run only one instance at a time.
+Some apps can spawn child that slip by. This is a more solid fix.
