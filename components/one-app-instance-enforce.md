@@ -1,180 +1,174 @@
-version 1.0.0
+# One-Instance Guarantee: One Clean App at a Time
+version 2.0.0
 
-# One-Instance Guarantee: No Orphans, No Duplicate Windows
+Exactly one app instance: one window, one console, one process tree.
+Force-kills and crashes leave nothing behind. Every launch starts clean.
+The mechanism is general; language examples are illustrations.
 
-How to make a desktop app (any language) run **exactly one window and one
-console at a time**, survive force-kills and crashes without leaving orphans,
-and always relaunch fresh. Written to be reusable: the mechanism is general,
-the language examples are illustrations.
+## Invariants
+1. At most one app window exists at any time (visible or hidden).
+2. Killing any part of the tree kills all of it — kernel-enforced, not discipline.
+3. Every launch reaps the previous run's strays before showing its window.
+4. The launcher console closes with the app.
 
-The goal state, stated as invariants:
+## The whole recipe (startup order)
+1. Acquire the singleton lock (B1). If held → tell the running instance to focus, exit.
+2. Create/join the kill-on-close tree (A).  Best-effort; never block startup.
+3. Sweep stray tagged windows (B2).       Best-effort; never block startup.
+4. Signal ready, create your tagged window, spawn children (they join the tree).
+5. On exit: the tree dies together; the lock releases itself.
 
-1. At most one app window ever exists on screen.
-2. Killing any part of the app (server, window client, helper) never leaves a
-   surviving piece behind — the kernel does the cleanup, not human discipline.
-3. Every launch is fresh: stray state from a previous instance is reconciled
-   at startup, before the new window appears.
-4. The launcher console closes with the app; no lingering prompt windows.
-
----
-
-## Why single-instance checks alone are not enough
-
-A naive guard ("check a lock, exit if already running") protects only the
-*main* process. Two failure modes slip through:
-
-- **Orphaned children.** The main process spawns a window client (or helper).
-  Force-kill the main process and the child survives — a ghost window with no
-  owner. The lock died with the parent; the window outlived it.
-- **Stray consoles.** A launcher script that pauses on error leaves a console
-  behind when the app is killed.
-
-So the guarantee needs three layers, each covering a different failure:
-
-| Layer | Covers | Mechanism |
-|---|---|---|
-| A. Tree cleanup | orphans on kill/crash | OS job / process group |
-| B. Singleton token | duplicate instances | lock + window reconciliation |
-| C. Console hygiene | lingering consoles | launcher exits with the app |
-
----
+Steps 2–3 are hardening: wrap them so any platform/permission failure degrades
+silently. A hardening step that can prevent launch is worse than none.
 
 ## Layer A — tree cleanup (the kernel does it)
 
-Put the whole process tree into an OS-level grouping that is torn down
-automatically when the group's owner dies.
+### Windows: Job Object (strongest — use this)
+- `CreateJobObjectW(NULL, NULL)`. The handle must be **non-inheritable**
+  (default security attributes, `bInheritHandle = FALSE`).
+- `SetInformationJobObject` → `JobObjectExtendedLimitInformation`,
+  flag `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (0x2000).
+- `AssignProcessToJobObject(job, GetCurrentProcess())` **before spawning anything**.
+- Children inherit the job automatically. Never use `CREATE_BREAKAWAY_FROM_JOB`.
+- Keep the handle in a module-level reference for the process lifetime.
+  When the last handle closes — exit, crash, or force-kill — the kernel
+  kills every process in the job.
 
-**Windows: Job Object with `KILL_ON_JOB_CLOSE`.**
+Two rules that make or break it:
+- **Nobody else may hold the job handle.** If a child inherits or duplicates
+  it, killing the parent no longer closes the last handle → orphans survive.
+- The job dies with the *handle holder*, not with any member. Killing a middle
+  process alone can leave its children until the holder dies or the next
+  launch sweeps them (B2).
 
-1. The main process creates a job object and assigns itself to it.
-2. Set the limit flag `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (0x2000).
-3. Children spawned afterwards (window clients, helpers) **inherit the job**.
-4. When the job's last handle closes — main process killed, crashed, or exited
-   — the kernel kills every process in the job.
+Windows 8+ supports nested jobs, so assignment works even when launched from
+another job (IDE, terminal, launcher). Older Windows may refuse — degrade silently.
 
-Key properties:
+### Linux: `PR_SET_PDEATHSIG` + the race check
+In each child, immediately after spawn:
+- `prctl(PR_SET_PDEATHSIG, SIGKILL)`
+- then check `getppid()`: if the parent already died between spawn and prctl,
+  exit now. This closes the race.
 
-- The handle must be kept open for the process's lifetime (store a reference;
-  garbage collection or scope exit that closes it will kill your own children).
-- A child cannot escape the job once assigned (short of deliberately breaking
-  away, which you must not do).
-- **Handle holder caveat:** the job dies when the *handle holder* dies, not
-  when any member dies. If a middle process (not the holder) is killed alone,
-  its children may survive until the holder dies. Kill-the-whole-tree at
-  launch time, or let Layer B reconcile strays at the next launch.
+Fine print: it fires when the parent *thread* that spawned you exits (threaded
+parents can trigger it early); it is **cleared on fork** — every process in the
+tree must set it itself. Process groups (`setpgid`) do **not** kill children on
+parent death; they only group signal delivery.
 
-**macOS / Linux: process groups + `PR_SET_PDEATHSIG`.**
+### macOS / any POSIX: the lifetime pipe
+macOS has no pdeathsig. One mechanism works on every POSIX:
+- Parent creates a pipe, keeps the write end open for its lifetime.
+- Pass the read end to every child at spawn.
+- Child watches the read end; when the parent dies (even SIGKILL) the write
+  end closes → child sees EOF → child exits.
 
-- Spawn children in the same process group (`setpgid`), and set
-  `prctl(PR_SET_PDEATHSIG, SIGKILL)` in each child so it dies when its parent
-  dies. No kernel job object exists; this is the equivalent guarantee.
+No race (fd passed at spawn), no stale state. It is cooperative — a wedged
+child can ignore it — which is why Windows jobs (kernel kills, no cooperation
+needed) are preferred where available. macOS alternative: `kqueue`
+`EVFILT_PROC` / `NOTE_EXIT` on the parent pid.
 
----
+## Layer B — one instance, clean windows
 
-## Layer B — singleton token (one window, reconciled at startup)
+### B1. The lock (main process)
+Use a lock the OS releases on death — it can never wedge:
+- Windows: named mutex `Local\<app-guid>` (per-session; `Global\` only if you
+  want one instance across all user sessions).
+- Linux: `flock()` on a lock file, or an abstract-namespace unix socket
+  (no filesystem residue).
+- macOS/BSD: `flock()` on a lock file.
+- Avoid PID-file "is it alive" checks: stale files + PID reuse wedge or misidentify.
+- If you use the TCP-bind trick on Windows, set `SO_EXCLUSIVEADDRUSE`
+  (`SO_REUSEADDR` lets a second process hijack the port).
 
-Two sub-mechanisms, because a lock and a window are different things:
+On startup:
+- **Acquired** → you are the instance. Continue.
+- **Held** → a live instance exists. Send it "focus" over a small IPC channel
+  (named pipe / unix socket) and exit. Let the running app focus its *own*
+  window — Windows often blocks cross-process `SetForegroundWindow`
+  (you get a taskbar flash instead).
+- **Held but never ready** within a generous grace period (e.g. 30 s — cold
+  starts are slow) → treat as broken: terminate the holder, take over.
+  Never kill immediately just because no window is visible yet; that kills
+  healthy slow starters.
 
-**B1. Lock for the main process.** A named mutex (Windows), a bound localhost
-socket (any OS), or a lock file with a live-PID check. The holder is the live
-instance; the OS releases it on death, so it can never wedge.
+### B2. The stray sweep (windows)
+Runs after you acquire the lock, before creating your window. At that point
+there is no live main instance — so **every window carrying your app tag is
+a stray**. Kill its owning process (best-effort); its windows die with it.
 
-- On startup: try to acquire. If held → the instance is live → bring its
-  window to the front and exit.
-- If the holder is alive but never produces a window (broken start), treat it
-  as stale: terminate it and take over, so the lock can never lock you out.
+Tag, don't guess:
+- Mark every window app-uniquely: `SetProp(hwnd, "<app-guid>", 1)` or a
+  private window class name. Sweep with `EnumWindows` + `GetProp`.
+  `EnumWindows` includes hidden windows — do not filter by visibility;
+  ghosts are often hidden.
+- **Never match by title**: titles change (documents, loading states, FPS
+  counters) and collide (a terminal or editor can show your exact title —
+  you would kill an innocent process).
+- **Never match by runtime image name** (`pythonw.exe`): it identifies the
+  runtime, not your app — and after lock acquisition, a same-runtime window
+  is precisely the orphan case.
+- Windowless strays are Layer A's job; the sweep only handles windows.
+- Wayland forbids cross-client window enumeration — rely on Layer A there.
 
-**B2. Window reconciliation for the UI.** The lock proves *server* liveness;
-it says nothing about *window* uniqueness. Enumerate all top-level windows
-whose title equals the app's title:
-
-- Window owned by a live instance of your own runtime → normal case, handled
-  by B1 (focus and exit).
-- Window owned by anything else (dead server's orphaned client, stale
-  instance) → **kill that process**. The title is app-specific, so any other
-  owner is by definition a stray.
-
-Run B2 *after* acquiring the lock and *before* creating your own window. This
-makes stray windows self-healing: every launch reaps the previous launch's
-ghosts, so accumulation is impossible over time.
-
----
+This makes ghosts self-healing: every launch reaps the previous run's strays
+before showing its own window. Accumulation is impossible.
 
 ## Layer C — console hygiene
-
-- The launcher should exit with the app and **not pause on error**. A
-  force-killed app makes the launcher resume; a `pause` there is a stray
-  console. (Keep pauses for genuine setup failures *before* launch, e.g.
-  missing runtime.)
-- Prefer a console-less launch (e.g. `pythonw`, detached window) when console
-  output is not needed; log to a file instead.
-- If the launcher must create the job (Layer A) so the console itself is part
-  of the tree, note that a process cannot pull its *parent* into a job it
-  creates — the launcher has to assign itself before spawning the app.
-
----
-
-## Startup order (language-agnostic)
-
-```
-1. acquire lock (B1)            -> if held: focus window, exit
-2. join kill-on-close tree      (A)  best-effort, never block startup
-3. reconcile stray windows      (B2) best-effort, never block startup
-4. create own window, spawn children (they inherit the job)
-5. on exit: release everything; children die with the job
-```
-
-Steps 2 and 3 must be **best-effort**: wrap them so any platform/permission
-failure degrades silently instead of crashing startup. A hardening feature
-that can prevent the app from launching is worse than no hardening.
-
----
+- The launcher waits for the app and exits when it exits. **No `pause` after
+  launch** — a force-killed app resumes the script; a pause there is a stray
+  console. Pause only for setup failures before launch (missing runtime).
+- Prefer console-less launch (`pythonw`, detached) when output isn't needed;
+  log to a file.
+- If the launcher creates the job so the console is part of the tree: it
+  assigns itself before spawning the app, and must **stay alive for the app's
+  whole lifetime** — if it exits early, the last job handle closes and the
+  kernel kills your app. Alternative: a *named* job (`CreateJobObjectW` with a
+  name) that the app opens itself (`OpenJobObjectW`) to hold its own handle.
 
 ## Language notes
-
-**Python (Windows):** call the Win32 APIs via `ctypes` (`CreateJobObjectW`,
-`SetInformationJobObject`, `AssignProcessToJobObject`, `CreateMutexW`,
-`EnumWindows`, `GetWindowThreadProcessId`, `OpenProcess`,
-`TerminateProcess`, `QueryFullProcessImageNameW`). Gotchas: set `restype`/
-`argtypes` for handle-returning and handle-accepting functions (pseudo-handles
-like `GetCurrentProcess()` overflow untyped arguments); keep the job handle in
-a module-level reference; catch broad `Exception` in the helpers, not just
-`OSError`.
-
-**JavaScript / Electron:** Electron has this built in —
-`app.requestSingleInstanceLock()` (B1) plus the `second-instance` event to
-focus the existing window. For orphaned child windows, Electron's own child
-process management plus a job object (via a small native module or
-`ffi-napi`) covers Layer A. For plain Node CLI apps, the same ctypes-style
-Win32 calls work through `koffi`/`ffi-napi`.
-
-**Other languages:** any FFI to the Win32 API works (C#, Rust `windows`
-crate, Go `syscall`). The job-object and window-enumeration calls are stable,
-undocumented-as-public but universally available. On POSIX, use process
-groups + `PR_SET_PDEATHSIG` and a lock file / unix socket for B1.
-
----
+- **Python (Windows)**: `ctypes` → `CreateJobObjectW`, `SetInformationJobObject`,
+  `AssignProcessToJobObject`, `CreateMutexW`, `EnumWindows`, `GetProp`,
+  `GetWindowThreadProcessId`, `OpenProcess`, `TerminateProcess`.
+  Set `restype`/`argtypes` on every handle-returning/accepting function
+  (untyped handles truncate on 64-bit; the `GetCurrentProcess()` pseudo-handle
+  overflows untyped args). Keep the job handle module-level. Catch broad
+  `Exception` in hardening helpers, not just `OSError`.
+- **Electron**: `app.requestSingleInstanceLock()` + `second-instance` covers B1
+  and focus. Children: `utilityProcess` where possible; a job object via a
+  small native module (`koffi`/`ffi-napi`) covers A.
+- **Any FFI** works (C# P/Invoke, Rust `windows` crate, Go `syscall`). These
+  are documented, stable public Win32 APIs.
 
 ## Verification checklist
+Test the guarantees; check the process list, not the screen.
+- Launch once → one tree, one window, one console.
+- Force-kill the main process → whole tree dies, zero survivors.
+- Crash (not just kill) the main process → same.
+- Kill the launcher (if it's in the job) → whole tree dies.
+- Launch twice in the same instant → exactly one wins the lock.
+- Launch again during a slow cold start → the starting instance is NOT killed.
+- Launch while running → existing window focused, second launch exits.
+- Kill only the window client's parent → next launch reaps the ghost before
+  showing its own window.
+- Inspect handles (Process Explorer) → no child holds the job handle.
+- Elevated stray + non-elevated launch → `TerminateProcess` may fail (access
+  denied); the sweep degrades silently. Known limitation.
 
-Test the guarantees, don't assume them:
+## What this does not cover
+- Files/temp state: the job kills processes, not files. Reconcile temp state
+  at startup with the same self-healing pattern.
+- Memory leaks: process hygiene doesn't fix them; a fresh relaunch resets memory.
+- Force-kill runs no cleanup handlers (`atexit`, etc.) — anything that must
+  survive belongs in startup reconciliation, not exit handlers.
 
-1. **Launch once** → exactly one tree (launcher, server, window client) and
-   one console.
-2. **Force-kill the server** → the entire tree dies, zero survivors
-   (this is the job-object proof; check the process list, not the screen).
-3. **Launch while running** → the existing window is focused, the second
-   launch exits, still one window.
-4. **Create a stray window** (kill only the window client's parent) → the
-   next launch reaps it before showing its own window.
-5. **Crash the server** (not just kill) → tree still dies via the job.
-
----
-
-## What this does *not* cover
-
-- **Memory leaks** are a separate mechanism: process hygiene doesn't fix them.
-  Bounded retention (caches, widget trees) plateaus; true leaks need profiling
-  per change. A fresh relaunch always resets memory to zero.
-- **Non-window strays** (background threads, temp files): the job covers
-  processes, not files. Clean temp state explicitly if it matters.
+## Changelog 2.0.0 (fixes over 1.0)
+- POSIX Layer A rewritten: pdeathsig is Linux-only + race check; process groups
+  don't kill on parent death; lifetime pipe for macOS/portable.
+- Job handle must be non-inheritable (an inherited handle defeats kill-on-close).
+- B2 identifies strays by app-unique window tag, not title/runtime image;
+  fixed the inverted same-runtime branch; hidden windows included.
+- Stale takeover now has a readiness grace period (no killing slow starters).
+- Launcher-created job: launcher must wait, or the app opens a named job.
+- Locks: `flock`/abstract socket instead of PID checks; `SO_EXCLUSIVEADDRUSE` note.
+- Focus via IPC to the running instance (Windows foreground-lock rules).
+- Wording: documented APIs; nested-job note; checklist extended.
